@@ -144,18 +144,19 @@ def fused_moe_kernel_gptq_awq(
 
     offs_bn = (pid_n * BLOCK_SIZE_N +
                tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
+    offs_rbn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N) 
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     a_ptrs = a_ptr + (offs_token[:, None] // top_k * stride_am +
                       offs_k[None, :] * stride_ak)
 
     if use_int4_w4a16:
         b_ptrs = b_ptr + off_experts * stride_be + \
-            (offs_k[:, None] // 2) * stride_bk + offs_bn[None, :] * \
+            (offs_k[:, None] // 2) * stride_bk + offs_rbn[None, :] * \
                 stride_bn
         b_shifter = (offs_k[:, None] % 2) * 4
     elif use_int8_w8a16:
         b_ptrs = b_ptr + off_experts * stride_be + \
-            offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
+            offs_k[:, None] * stride_bk + offs_rbn[None, :] * stride_bn
 
     if not has_zp and use_int4_w4a16:
         b_zp_num = 8
@@ -190,7 +191,7 @@ def fused_moe_kernel_gptq_awq(
             b = (b >> b_shifter) & 0xF
 
         b_scale_ptrs = b_scale_ptr + off_experts * stride_bse + \
-            offs_bn[None, :] * stride_bsn + \
+            offs_rbn[None, :] * stride_bsn + \
             ((offs_k[:, None] + BLOCK_SIZE_K * k) // group_size) * \
                 stride_bsk
         b_scale = tl.load(b_scale_ptrs, mask=k_mask, other=k_other)
@@ -724,6 +725,7 @@ def invoke_fused_moe_kernel(A: torch.Tensor,
             group_size=block_shape[1],
             num_experts=B.shape[0],
             bit=4 if use_int4_w4a16 else 8)
+        use_moe_wna16_cuda = False
         config = config.copy()
         config.update(
             get_moe_wna16_block_config(config=config,
@@ -976,6 +978,7 @@ def get_default_config(
         bit = 4 if dtype == "int4_w4a16" else 8
         use_moe_wna16_cuda = should_moe_wna16_use_cuda(M * topk,
                                                        block_shape[1], E, bit)
+        use_moe_wna16_cuda = False
         if use_moe_wna16_cuda:
             config = {"BLOCK_SIZE_M": min(16, M)}
         elif M <= 20:
